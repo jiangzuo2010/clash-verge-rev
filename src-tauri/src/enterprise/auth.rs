@@ -9,6 +9,7 @@ use crate::core::handle::Handle;
 use anyhow::{Context as _, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, Utc};
+use clash_verge_logging::{Type, logging};
 use parking_lot::Mutex;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
@@ -288,7 +289,7 @@ async fn handle_callback_request(
             "企业登录已完成，可以关闭此窗口。",
         )),
         Err(err) => {
-            log::warn!("enterprise login callback failed: {err}");
+            logging!(warn, Type::Core, "企业登录回调失败: {err:#}");
             Ok(callback_response(
                 warp::http::StatusCode::BAD_REQUEST,
                 "企业登录失败，请重试或联系管理员。",
