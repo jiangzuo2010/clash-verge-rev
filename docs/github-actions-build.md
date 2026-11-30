@@ -28,11 +28,13 @@ git push origin v2.5.8.7
 
 四个架构全部构建，产物汇总为**草稿** Release，并把自更新文件上传到 COS。**上传后已安装的客户端立即能检测到更新，不需要等 Release 点 Publish**。
 
-tag 名含 `-rc`（如版本 `2.5.9-rc.1` 的 `v2.5.9-rc.1`）时，Release 标记为预发布且不上传 COS，已安装的客户端不会收到，可以用来试发。
+版本号格式为 `<上游版本>+<N>`：`X.Y.Z` 始终与已合并的上游版本一致，只在合并上游时变动；自己的发布只递增 `N`。
+
+试发用 `v2.5.8.8-rc.1` 这样的 tag，版本号仍是正式的 `2.5.8+8`。此时 Release 标记为预发布且不上传 COS，已安装的客户端不会收到。试发没问题就在**同一个提交**上推 `v2.5.8.8`；如果需要修改代码，先把 `N` 加一再试发，否则装了 rc 的机器版本号相同，收不到修复后的正式版。
 
 发布前有以下门禁，任何一项不通过都不会创建 Release，也不会上传 COS：
 
-- **版本号**：`tauri.conf.json`、`package.json`、`Cargo.toml`、`Cargo.lock` 一致，且与 tag 对应。
+- **版本号**：格式为 `X.Y.Z+N`，`tauri.conf.json`、`package.json`、`Cargo.toml`、`Cargo.lock` 一致，且与 tag 对应。
 - **Secrets**：`ENTERPRISE_POLICY_CRYPTO_SECRET`、`TAURI_PRIVATE_KEY`、`COS_SECRET_ID`、`COS_SECRET_KEY`、`COS_BUCKET` 都已配置，且策略密钥不是代码中的默认值。
 - **测试**：`release-checks.yml` 的前端 lint、类型检查、测试，以及 Windows 和 macOS 的 Rust 测试全部通过。
 - **自更新清单**：包含全部四个架构，且签名密钥与 `pubkey` 匹配。

@@ -75,8 +75,18 @@ jobs:
               failed=1
             fi
           done
-          if [[ "$GITHUB_REF_NAME" != "$expected" ]]; then
-            echo "::error::tag $GITHUB_REF_NAME 与版本 $version 不符，应为 $expected"
+          # 主版本号与上游一致，自己的发布只递增 N。rc 不能写进版本号：
+          # 客户端把非数字的 N 当作 0，会把更旧的版本当成更新
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+[0-9]+$ ]]; then
+            echo "::error::版本 $version 的格式应为 <上游版本>+<数字>"
+            failed=1
+          fi
+          tag="$GITHUB_REF_NAME"
+          if [[ "$tag" =~ ^(.+)-rc\.[0-9]+$ ]]; then
+            tag="${BASH_REMATCH[1]}"
+          fi
+          if [[ "$tag" != "$expected" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME 与版本 $version 不符，应为 $expected 或 $expected-rc.<数字>"
             failed=1
           fi
           exit "$failed"
