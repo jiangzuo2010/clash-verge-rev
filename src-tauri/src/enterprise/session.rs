@@ -7,6 +7,7 @@ use chrono::{DateTime, Duration, Utc};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::Mutex;
 
 const IAM_ME_PATH: &str = "/iam/user/me";
 const IAM_ME_APPS_PATH: &str = "/iam/user/me/apps";
@@ -57,16 +58,26 @@ pub async fn force_refresh_enterprise_session() -> Result<EnterpriseState> {
 }
 
 async fn refresh_enterprise_session(force: bool) -> Result<EnterpriseState> {
-    let mut state = EnterpriseState::load().await;
+    // A refresh token may be single-use, so concurrent callers must not spend the same one.
+    static REFRESH: Mutex<()> = Mutex::const_new(());
+    let _refresh = REFRESH.lock().await;
+
+    let (generation, state) = EnterpriseState::snapshot().await;
     if !state.config.enabled {
         bail!("enterprise mode is disabled");
     }
-    if let Err(err) = ensure_access_token(&mut state, force).await {
-        state.save().await?;
-        return Err(err);
+    let result = ensure_access_token(generation, state, force).await;
+    if let Err(err) = &result
+        && is_session_revoked(err)
+    {
+        EnterpriseState::update_if_current(generation, |state| {
+            state.clear_session();
+            state.clear_policy();
+            Ok(())
+        })
+        .await?;
     }
-    state.save().await?;
-    Ok(state)
+    result
 }
 
 pub async fn revoke_enterprise_session(state: &EnterpriseState) -> Result<()> {
@@ -118,7 +129,7 @@ pub async fn hydrate_enterprise_user(state: &mut EnterpriseState) -> Result<()> 
     Ok(())
 }
 
-async fn ensure_access_token(state: &mut EnterpriseState, force: bool) -> Result<()> {
+async fn ensure_access_token(generation: u64, state: EnterpriseState, force: bool) -> Result<EnterpriseState> {
     if !state.session.authenticated {
         bail!("enterprise session is not authenticated");
     }
@@ -126,7 +137,7 @@ async fn ensure_access_token(state: &mut EnterpriseState, force: bool) -> Result
         bail!("enterprise session is missing access token");
     }
     if !force && !should_refresh(&state.session)? {
-        return Ok(());
+        return Ok(state);
     }
 
     let refresh_token = state
@@ -134,31 +145,28 @@ async fn ensure_access_token(state: &mut EnterpriseState, force: bool) -> Result
         .refresh_token
         .as_deref()
         .ok_or_else(|| anyhow!("enterprise session is missing refresh token"))?;
-    let token = match refresh_access_token(&state.config, refresh_token).await {
-        Ok(token) => token,
-        Err(err) => {
-            if is_session_revoked(&err) {
-                state.clear_session();
-                state.clear_policy();
-            }
-            return Err(err);
+    let token = refresh_access_token(&state.config, refresh_token).await?;
+    // Persist before any further request: the previous refresh token may already be spent.
+    let mut refreshed = EnterpriseState::update_if_current(generation, |state| {
+        state.session.access_token = Some(token.access_token);
+        if token.refresh_token.is_some() {
+            state.session.refresh_token = token.refresh_token;
         }
-    };
-    state.session.access_token = Some(token.access_token);
-    if token.refresh_token.is_some() {
-        state.session.refresh_token = token.refresh_token;
-    }
-    state.session.access_token_expires_at = token
-        .expires_in
-        .map(|seconds| (Utc::now() + Duration::seconds(seconds)).to_rfc3339());
-    if let Err(err) = hydrate_enterprise_user(state).await {
-        if is_session_revoked(&err) {
-            state.clear_session();
-            state.clear_policy();
-        }
-        return Err(err);
-    }
-    Ok(())
+        state.session.access_token_expires_at = token
+            .expires_in
+            .map(|seconds| (Utc::now() + Duration::seconds(seconds)).to_rfc3339());
+        Ok(())
+    })
+    .await?;
+
+    hydrate_enterprise_user(&mut refreshed).await?;
+    EnterpriseState::update_if_current(generation, |state| {
+        let pending_auth = state.session.pending_auth.take();
+        state.session = refreshed.session;
+        state.session.pending_auth = pending_auth;
+        Ok(())
+    })
+    .await
 }
 
 async fn refresh_access_token(config: &EnterpriseConfig, refresh_token: &str) -> Result<TokenResponse> {

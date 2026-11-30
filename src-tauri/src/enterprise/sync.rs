@@ -78,18 +78,31 @@ fn policy_status_error(status: reqwest::StatusCode, body: Option<&Value>) -> any
 }
 
 pub async fn sync_enterprise_policy_from_server() -> Result<EnterpriseState> {
-    let result = sync_policy_once().await;
+    let (generation, _) = EnterpriseState::snapshot().await;
+    let result = sync_policy_once(generation).await;
     if let Err(err) = &result
         && (is_policy_rejection(err) || is_token_rejection(err))
     {
-        let mut state = EnterpriseState::load().await;
-        if is_token_rejection(err) {
-            state.clear_session();
-        }
-        state.clear_policy();
-        if let Err(save_err) = state.save().await {
-            logging!(warn, Type::Core, "保存已拒绝的企业策略状态失败: {}", save_err);
-        }
+        let cleared = EnterpriseState::update_if_current(generation, |state| {
+            if is_token_rejection(err) {
+                state.clear_session();
+            }
+            state.clear_policy();
+            Ok(())
+        })
+        .await;
+        let state = match cleared {
+            Ok(state) => state,
+            Err(save_err) => {
+                logging!(warn, Type::Core, "保存已拒绝的企业策略状态失败: {}", save_err);
+                // Still fail closed on a rejection that could not be saved, unless the session was replaced.
+                let (current, mut state) = EnterpriseState::snapshot().await;
+                if current == generation {
+                    state.clear_policy();
+                }
+                state
+            }
+        };
         if let Err(apply_err) = super::runtime::apply_enterprise_runtime_state(&state).await {
             logging!(warn, Type::Core, "策略被拒绝后应用企业运行时状态失败: {}", apply_err);
         }
@@ -97,7 +110,7 @@ pub async fn sync_enterprise_policy_from_server() -> Result<EnterpriseState> {
     result
 }
 
-async fn sync_policy_once() -> Result<EnterpriseState> {
+async fn sync_policy_once(generation: u64) -> Result<EnterpriseState> {
     let mut state = refresh_enterprise_session_if_needed().await?;
     let access_token = state
         .session
@@ -118,9 +131,7 @@ async fn sync_policy_once() -> Result<EnterpriseState> {
         }
         result => result?,
     };
-    state.set_cached_policy(policy)?;
-    state.save().await?;
-    Ok(state)
+    EnterpriseState::update_if_current(generation, |state| state.set_cached_policy(policy)).await
 }
 
 async fn fetch_policy(policy_base_url: &str, access_token: &str, app_code: &str) -> Result<EnterprisePolicy> {

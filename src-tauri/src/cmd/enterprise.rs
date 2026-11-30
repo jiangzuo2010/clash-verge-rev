@@ -16,29 +16,37 @@ pub async fn get_enterprise_state() -> CmdResult<EnterpriseStateView> {
 #[tauri::command]
 pub async fn patch_enterprise_config(patch: EnterpriseConfigPatch) -> CmdResult<EnterpriseStateView> {
     let disabling = patch.enabled == Some(false);
-    let mut state = EnterpriseState::load().await;
+    let (previous, state) = EnterpriseState::replace_session(|state| {
+        state.config.patch(patch);
+        if !state.config.enabled {
+            state.clear_session();
+            state.clear_policy();
+        }
+        Ok(())
+    })
+    .await
+    .stringify_err()?;
+    let applied = apply_enterprise_runtime_state(&state).await;
     if disabling {
-        revoke_session_best_effort(&state).await;
+        revoke_session_best_effort(&previous).await;
     }
-    state.config.patch(patch);
-    if !state.config.enabled {
-        state.clear_session();
-        state.clear_policy();
-    }
-    state.save().await.stringify_err()?;
-    apply_enterprise_runtime_state(&state).await.stringify_err()?;
+    applied.stringify_err()?;
     Ok(state.to_view())
 }
 
 #[tauri::command]
 pub async fn clear_enterprise_session() -> CmdResult<EnterpriseStateView> {
     shutdown_enterprise_login_callback();
-    let mut state = EnterpriseState::load().await;
-    revoke_session_best_effort(&state).await;
-    state.clear_session();
-    state.clear_policy();
-    state.save().await.stringify_err()?;
-    apply_enterprise_runtime_state(&state).await.stringify_err()?;
+    let (previous, state) = EnterpriseState::replace_session(|state| {
+        state.clear_session();
+        state.clear_policy();
+        Ok(())
+    })
+    .await
+    .stringify_err()?;
+    let applied = apply_enterprise_runtime_state(&state).await;
+    revoke_session_best_effort(&previous).await;
+    applied.stringify_err()?;
     Ok(state.to_view())
 }
 
