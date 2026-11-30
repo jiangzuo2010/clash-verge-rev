@@ -21,12 +21,21 @@ Actions → Build Installers → Run workflow。可选择只构建 `macos` 或 `
 **推 tag**（正式发版）
 
 ```bash
-# tag 必须与 package.json 的 version 一致
-git tag v2.5.3
-git push origin v2.5.3
+# 版本 2.5.8+7 的 tag 是 v2.5.8.7（+ 写成点）
+git tag v2.5.8.7
+git push origin v2.5.8.7
 ```
 
-四个架构全部构建，产物汇总为**草稿** Release。确认无误后在 GitHub 上点 Publish 才会对外可见。tag 名含 `-rc` 时标记为预发布。
+四个架构全部构建，产物汇总为**草稿** Release，并把自更新文件上传到 COS。**上传后已安装的客户端立即能检测到更新，不需要等 Release 点 Publish**。
+
+tag 名含 `-rc`（如版本 `2.5.9-rc.1` 的 `v2.5.9-rc.1`）时，Release 标记为预发布且不上传 COS，已安装的客户端不会收到，可以用来试发。
+
+发布前有以下门禁，任何一项不通过都不会创建 Release，也不会上传 COS：
+
+- **版本号**：`tauri.conf.json`、`package.json`、`Cargo.toml`、`Cargo.lock` 一致，且与 tag 对应。
+- **Secrets**：`ENTERPRISE_POLICY_CRYPTO_SECRET`、`TAURI_PRIVATE_KEY`、`COS_SECRET_ID`、`COS_SECRET_KEY`、`COS_BUCKET` 都已配置，且策略密钥不是代码中的默认值。
+- **测试**：`release-checks.yml` 的前端 lint、类型检查、测试，以及 Windows 和 macOS 的 Rust 测试全部通过。
+- **自更新清单**：包含全部四个架构，且签名密钥与 `pubkey` 匹配。
 
 ## 需要配置的 Secrets
 
@@ -60,7 +69,7 @@ openssl rand -base64 48 | tr -d '\n'
 
 格式没有限制（任意字符串都会被 SHA256 摘要），但既然是安全边界，用高熵随机串。
 
-**不配置的后果**：回落到 `sync.rs` 中硬编码的 `chineuro-enterprise-policy-transport-secret-v1`。该值在代码库中公开可见，任何人都能解密策略下发内容。**仅可用于测试包，正式分发必须配置。**
+**不配置的后果**：tag 发版会直接失败；手动出的测试包回落到 `sync.rs` 中硬编码的 `chineuro-enterprise-policy-transport-secret-v1`。该值在代码库中公开可见，任何人都能解密策略下发内容。**仅可用于测试包。**
 
 ### `TAURI_PRIVATE_KEY`
 
@@ -75,7 +84,7 @@ pbcopy < ~/.tauri/chineuro-proxy.key
 
 这把私钥**丢了就无法补救**：只能重新生成一对并更新 `tauri.conf.json` 的 pubkey，而已经装在用户机器上的旧版本将永远无法再自动更新，必须手动分发一次。建议另外备份到密码管理器。
 
-**不配置的后果**：workflow 会自动关闭 `createUpdaterArtifacts` 继续出包（否则 tauri 会因为「有公钥但没私钥」直接构建失败），但装出来的应用**不支持应用内自动更新**，只能手动下载新版覆盖安装。
+**不配置的后果**：tag 发版会直接失败；手动出测试包时 workflow 会自动关闭 `createUpdaterArtifacts` 继续出包（否则 tauri 会因为「有公钥但没私钥」直接构建失败），但装出来的应用**不支持应用内自动更新**，只能手动下载新版覆盖安装。
 
 ### `TAURI_KEY_PASSWORD`
 

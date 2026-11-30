@@ -1,0 +1,58 @@
+name: Release Checks
+
+# Called by build-installers.yml before anything is published. The other check workflows only
+# run on pull requests, so a tag pushed straight from a branch would otherwise ship untested.
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/release-checks.yml'
+
+permissions:
+  contents: read
+
+env:
+  HUSKY: 0
+
+jobs:
+  frontend:
+    name: frontend checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.21.0'
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+
+  rust:
+    name: rust tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99.0'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-checks
+
+      - name: cargo test
+        working-directory: src-tauri
+        run: cargo test --all-features --locked

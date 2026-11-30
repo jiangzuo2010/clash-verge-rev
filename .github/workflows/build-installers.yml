@@ -3,16 +3,16 @@ name: Build Installers
 # 为 ChinEuro Secure Access 构建 macOS / Windows 安装包。
 #   - 手动触发：产物上传到 workflow artifacts，可只构建某一个平台
 #   - 推送 v*.*.* tag：构建全部架构并发布到 GitHub Release（草稿），同时把自更新文件上传到 COS，
-#     已安装的客户端随即会检测到这个版本
+#     已安装的客户端随即会检测到这个版本（tag 名含 -rc 时不上传）。发布前须通过 preflight 和 release-checks.yml
 #
-# 可选 secrets：
-#   ENTERPRISE_POLICY_CRYPTO_SECRET  企业策略加密密钥，编译期注入；不配则回落代码内默认值
-#   TAURI_PRIVATE_KEY                应用自更新签名私钥；不配则跳过自更新产物
+# secrets（标 * 的在 tag 发版时必填，手动出测试包可以不配）：
+# * ENTERPRISE_POLICY_CRYPTO_SECRET  企业策略加密密钥，编译期注入；不配则回落代码内默认值
+# * TAURI_PRIVATE_KEY                应用自更新签名私钥；不配则跳过自更新产物
 #   TAURI_KEY_PASSWORD               上述私钥的密码
 #   WINDOWS_CERTIFICATE              Windows 代码签名证书（Base64 PFX）；不配则 Windows 包不签名
 #   WINDOWS_CERTIFICATE_PASSWORD     上述 PFX 的密码
-#   COS_SECRET_ID / COS_SECRET_KEY   腾讯云 COS 访问密钥；推送 tag 时用来上传自更新文件
-#   COS_BUCKET                       自更新文件所在的香港 bucket，形如 name-1250000000
+# * COS_SECRET_ID / COS_SECRET_KEY   腾讯云 COS 访问密钥；推送 tag 时用来上传自更新文件
+# * COS_BUCKET                       自更新文件所在的香港 bucket，形如 name-1250000000
 on:
   workflow_dispatch:
     inputs:
@@ -48,9 +48,83 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 让明显不能发布的 tag 在占用构建 runner 之前就失败
+  preflight:
+    name: 发版前检查
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: 校验版本号
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version src-tauri/tauri.conf.json)
+          package=$(jq -r .version package.json)
+          cargo=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)
+          lock=$(grep -A1 '^name = "chineuro-proxy"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
+          # 版本号里的 + 在 tag 中写成点：2.5.8+7 对应 v2.5.8.7
+          expected="v${version//+/.}"
+
+          failed=0
+          for pair in "package.json=$package" "src-tauri/Cargo.toml=$cargo" "Cargo.lock=$lock"; do
+            if [[ "${pair#*=}" != "$version" ]]; then
+              echo "::error::${pair%%=*} 的版本是 ${pair#*=}，与 tauri.conf.json 的 $version 不一致"
+              failed=1
+            fi
+          done
+          if [[ "$GITHUB_REF_NAME" != "$expected" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME 与版本 $version 不符，应为 $expected"
+            failed=1
+          fi
+          exit "$failed"
+
+      - name: 校验发版 secrets
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          ENTERPRISE_POLICY_CRYPTO_SECRET: ${{ secrets.ENTERPRISE_POLICY_CRYPTO_SECRET }}
+          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
+          COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
+          COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
+          COS_BUCKET: ${{ secrets.COS_BUCKET }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for name in ENTERPRISE_POLICY_CRYPTO_SECRET TAURI_PRIVATE_KEY COS_SECRET_ID COS_SECRET_KEY COS_BUCKET; do
+            value="${!name}"
+            # build.rs 把纯空白也当作未配置
+            if [[ -z "${value//[[:space:]]/}" ]]; then
+              echo "::error::未配置 ${name}，不能发版"
+              failed=1
+            fi
+          done
+
+          default=$(sed -n 's/^const POLICY_CRYPTO_DEFAULT_SECRET: &str = "\(.*\)";$/\1/p' src-tauri/src/enterprise/sync.rs)
+          if [[ -z "$default" ]]; then
+            echo '::error::在 sync.rs 中找不到 POLICY_CRYPTO_DEFAULT_SECRET，请同步更新这项检查'
+            failed=1
+          elif [[ "$ENTERPRISE_POLICY_CRYPTO_SECRET" == *"$default"* ]]; then
+            echo '::error::ENTERPRISE_POLICY_CRYPTO_SECRET 使用了代码中公开的默认值，不能发版'
+            failed=1
+          fi
+          exit "$failed"
+
+  checks:
+    name: 测试
+    needs: [preflight]
+    # 条件须与 release 一致，否则这里被跳过时 release 也会被跳过
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.draft_release == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-checks.yml
+
   # 按选择的平台裁剪构建矩阵，未选中的架构不会占用 runner
   setup:
     name: 准备构建矩阵
+    needs: [preflight]
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.build_matrix.outputs.matrix }}
@@ -241,7 +315,7 @@ jobs:
 
   release:
     name: 发布 Release
-    needs: [build]
+    needs: [build, checks]
     # tag 推送时自动发布；手动触发时按勾选决定
     if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.draft_release == 'true'
     runs-on: ubuntu-latest
@@ -293,6 +367,35 @@ jobs:
             '{version: $v, notes: "", pub_date: $d, platforms: $p}' > artifacts/latest.json
           cat artifacts/latest.json
 
+      # 残缺的清单会覆盖线上版本，让缺失的平台收不到更新；
+      # 换过私钥的签名则会被所有已安装的客户端拒绝
+      - name: 校验自更新清单
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f artifacts/latest.json ]]; then
+            echo '::error::没有生成 latest.json，不能发版'
+            exit 1
+          fi
+
+          # minisign 的公钥和签名第二行解码后，第 3-10 字节都是密钥 ID
+          key_id() { base64 -d | sed -n 2p | base64 -d | od -An -tx1 -j2 -N8 | tr -d ' \n'; }
+          expected=$(jq -r .plugins.updater.pubkey source/src-tauri/tauri.conf.json | key_id)
+
+          failed=0
+          for key in darwin-aarch64 darwin-x86_64 windows-x86_64 windows-aarch64; do
+            signature=$(jq -r --arg k "$key" '.platforms[$k].signature // ""' artifacts/latest.json)
+            if [[ -z "$signature" ]]; then
+              echo "::error::latest.json 缺少 ${key}，不能发版"
+              failed=1
+            elif [[ "$(key_id <<< "$signature" || true)" != "$expected" ]]; then
+              echo "::error::$key 的签名密钥与 tauri.conf.json 的 pubkey 不匹配，客户端会拒绝这个更新"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
       - name: 列出待发布文件
         run: ls -lh artifacts
 
@@ -312,7 +415,8 @@ jobs:
       # updates.taxspace.eu 指向这个 bucket。先传安装包，最后替换 latest.json，
       # 避免客户端读到新清单时安装包还没到位
       - name: 上传自更新文件到腾讯云 COS
-        if: startsWith(github.ref, 'refs/tags/v')
+        # rc 只生成草稿 Release，不推送给已安装的客户端
+        if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-rc')
         shell: bash
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.COS_SECRET_ID }}
