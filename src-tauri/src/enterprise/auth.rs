@@ -54,7 +54,7 @@ struct CallbackQuery {
 }
 
 pub async fn start_enterprise_login(open_browser: bool) -> Result<EnterpriseLoginStart> {
-    let mut state = EnterpriseState::load().await;
+    let state = EnterpriseState::load().await;
     if !state.config.enabled {
         bail!("enterprise mode is disabled");
     }
@@ -65,13 +65,17 @@ pub async fn start_enterprise_login(open_browser: bool) -> Result<EnterpriseLogi
     let redirect_uri = state.config.keycloak_redirect_uri.clone();
     let auth_url = build_auth_url(&state.config, &auth_state, &code_challenge)?;
 
-    state.session.pending_auth = Some(EnterprisePendingAuth {
+    let pending_auth = EnterprisePendingAuth {
         state: auth_state.clone(),
         redirect_uri: redirect_uri.clone(),
         created_at: now_rfc3339(),
         code_verifier: Some(code_verifier),
-    });
-    state.save().await?;
+    };
+    EnterpriseState::replace_session(|state| {
+        state.session.pending_auth = Some(pending_auth);
+        Ok(())
+    })
+    .await?;
     start_callback_server(&redirect_uri)?;
 
     if open_browser {
@@ -100,8 +104,12 @@ pub async fn complete_enterprise_login(request: EnterpriseAuthCodeRequest) -> Re
         bail!("enterprise login state does not match");
     }
     if is_expired(&pending.created_at)? {
-        state.session.pending_auth = None;
-        state.save().await?;
+        EnterpriseState::replace_session(|state| {
+            ensure_login_pending(state, &request.state)?;
+            state.session.pending_auth = None;
+            Ok(())
+        })
+        .await?;
         bail!("enterprise login has expired");
     }
 
@@ -119,15 +127,34 @@ pub async fn complete_enterprise_login(request: EnterpriseAuthCodeRequest) -> Re
             .map(|seconds| (Utc::now() + Duration::seconds(seconds)).to_rfc3339()),
         ..EnterpriseSession::default()
     };
-    if let Err(err) = hydrate_enterprise_user(&mut state).await {
-        state.clear_session();
-        state.clear_policy();
-        state.save().await?;
-        return Err(err);
-    }
-    state.save().await?;
+    let hydrated = hydrate_enterprise_user(&mut state).await;
+    let (_, saved) = EnterpriseState::replace_session(|current| {
+        ensure_login_pending(current, &request.state)?;
+        if hydrated.is_ok() {
+            current.session = state.session;
+        } else {
+            current.clear_session();
+            current.clear_policy();
+        }
+        Ok(())
+    })
+    .await?;
+    hydrated?;
 
-    Ok(state)
+    Ok(saved)
+}
+
+/// The user may have signed out or restarted the login while the code was being exchanged.
+fn ensure_login_pending(state: &EnterpriseState, auth_state: &str) -> Result<()> {
+    if state
+        .session
+        .pending_auth
+        .as_ref()
+        .is_none_or(|pending| pending.state != auth_state)
+    {
+        bail!("enterprise login was cancelled");
+    }
+    Ok(())
 }
 
 pub fn shutdown_enterprise_login_callback() {

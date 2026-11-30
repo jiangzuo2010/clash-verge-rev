@@ -3,10 +3,11 @@ use crate::{
     config::{deserialize_encrypted, serialize_encrypted},
     utils::{dirs, help},
 };
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use clash_verge_logging::{Type, logging};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use tokio::sync::Mutex;
 
 const ENTERPRISE_STATE_FILE: &str = "enterprise.yaml";
 const PRODUCTION_API_BASE_URL: &str = "https://api.chineuro.cn/gateway/api";
@@ -14,6 +15,10 @@ const PRODUCTION_KEYCLOAK_BASE_URL: &str = "https://auth.chineuro.cn";
 // Pre-release builds persisted these test endpoints as their defaults.
 const LEGACY_TEST_API_BASE_URL: &str = "https://api-t.taxspace.cn/gateway/api";
 const LEGACY_TEST_KEYCLOAK_BASE_URL: &str = "https://kc-t.taxspace.cn";
+
+/// Serializes writes to the state file and counts sign-ins, sign-outs and config changes, so a result
+/// computed across a network request cannot overwrite a newer session. Never hold it across a request.
+static SESSION_GENERATION: Mutex<u64> = Mutex::const_new(0);
 
 #[derive(Default, Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -212,13 +217,81 @@ impl EnterpriseState {
             Err(_) => return Self::default(),
         };
 
-        let mut state = help::read_yaml::<Self>(&path).await.unwrap_or_default();
-        if state.migrate_legacy_test_endpoints()
-            && let Err(err) = state.save().await
-        {
-            logging!(warn, Type::Config, "保存企业配置迁移失败: {}", err);
+        Self::read(&path).await.unwrap_or_else(|err| {
+            logging!(warn, Type::Config, "读取企业状态失败，按未登录处理: {err:#}");
+            Self::default()
+        })
+    }
+
+    pub(super) async fn snapshot() -> (u64, Self) {
+        let generation = SESSION_GENERATION.lock().await;
+        (*generation, Self::load().await)
+    }
+
+    /// Writes a result obtained for the session `generation` was taken from, unless that session is gone.
+    pub(super) async fn update_if_current(
+        generation: u64,
+        change: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Self> {
+        let path = enterprise_state_path()?;
+        let mut current = SESSION_GENERATION.lock().await;
+        if *current != generation {
+            bail!("enterprise session changed while the request was running");
         }
-        state
+        let (_, state) = Self::commit(&path, &mut current, false, change).await?;
+        drop(current);
+        Ok(state)
+    }
+
+    /// Starts, ends or reconfigures the session. Returns the states before and after.
+    pub(crate) async fn replace_session(change: impl FnOnce(&mut Self) -> Result<()>) -> Result<(Self, Self)> {
+        let path = enterprise_state_path()?;
+        let mut generation = SESSION_GENERATION.lock().await;
+        let result = Self::commit(&path, &mut generation, true, change).await;
+        drop(generation);
+        result
+    }
+
+    async fn commit(
+        path: &Path,
+        generation: &mut u64,
+        replaces_session: bool,
+        change: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<(Self, Self)> {
+        let before = match Self::read(path).await {
+            Ok(state) => state,
+            // A failed read must not turn the result of a request into a signed-out state.
+            Err(err) if !replaces_session => return Err(err),
+            Err(err) => {
+                let backup = path.with_extension("yaml.bak");
+                tokio::fs::copy(path, &backup)
+                    .await
+                    .context("failed to back up the unreadable enterprise state")?;
+                logging!(
+                    warn,
+                    Type::Config,
+                    "企业状态无法读取，已备份到 {}: {err:#}",
+                    backup.display()
+                );
+                Self::default()
+            }
+        };
+        let mut state = before.clone();
+        change(&mut state)?;
+        state.save_to(path).await?;
+        if replaces_session || (before.session.authenticated && !state.session.authenticated) {
+            *generation += 1;
+        }
+        Ok((before, state))
+    }
+
+    async fn read(path: &Path) -> Result<Self> {
+        if !tokio::fs::try_exists(path).await? {
+            return Ok(Self::default());
+        }
+        let mut state = help::read_yaml::<Self>(path).await?;
+        state.migrate_legacy_test_endpoints();
+        Ok(state)
     }
 
     /// Tokens and policies issued by the test environment are not valid in production.
@@ -238,14 +311,13 @@ impl EnterpriseState {
         true
     }
 
-    pub async fn save(&self) -> Result<()> {
-        let path = enterprise_state_path()?;
+    async fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .with_context(|| format!("failed to create enterprise state directory \"{}\"", parent.display()))?;
         }
-        help::save_yaml(&path, self, Some("# Clash Verge Enterprise State")).await
+        help::save_yaml(path, self, Some("# Clash Verge Enterprise State")).await
     }
 
     pub const fn is_authenticated(&self) -> bool {
@@ -373,6 +445,50 @@ fn non_empty(value: Option<String>) -> Option<String> {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn commit_tracks_sessions_and_keeps_unreadable_state() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("enterprise-state-{}", nanoid::nanoid!()));
+        let path = dir.join(ENTERPRISE_STATE_FILE);
+        let mut generation = 0;
+
+        EnterpriseState::commit(&path, &mut generation, true, |state| {
+            state.session.authenticated = true;
+            Ok(())
+        })
+        .await?;
+        EnterpriseState::commit(&path, &mut generation, false, |state| {
+            state.session.username = Some("employee".into());
+            Ok(())
+        })
+        .await?;
+        assert_eq!(generation, 1);
+
+        EnterpriseState::commit(&path, &mut generation, false, |state| {
+            state.clear_session();
+            Ok(())
+        })
+        .await?;
+        assert_eq!(generation, 2);
+
+        tokio::fs::write(&path, "session: [").await?;
+        assert!(EnterpriseState::read(&path).await.is_err());
+        assert!(
+            EnterpriseState::commit(&path, &mut generation, false, |_| Ok(()))
+                .await
+                .is_err()
+        );
+        assert_eq!(tokio::fs::read_to_string(&path).await?, "session: [");
+        EnterpriseState::commit(&path, &mut generation, true, |_| Ok(())).await?;
+        assert_eq!(
+            tokio::fs::read_to_string(path.with_extension("yaml.bak")).await?,
+            "session: ["
+        );
+        assert!(EnterpriseState::read(&path).await.is_ok());
+
+        tokio::fs::remove_dir_all(dir).await?;
+        Ok(())
+    }
 
     #[test]
     fn default_enterprise_config_points_to_production_environment() {
