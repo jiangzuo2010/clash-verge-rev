@@ -12,7 +12,10 @@ use crate::{
         validate::CoreConfigValidator,
     },
     enhance,
-    enterprise::{EnterpriseState, build_managed_proxy_config, ensure_managed_config_allowed, is_login_required},
+    enterprise::{
+        EnterpriseState, build_managed_proxy_config, ensure_managed_config_allowed, is_login_required,
+        is_proxy_not_needed,
+    },
     process::AsyncHandler,
     utils::{dirs, help},
 };
@@ -149,6 +152,11 @@ impl Config {
         if let Err(err) = Self::generate().await {
             if is_login_required(&err) {
                 logging!(info, Type::Config, "企业模式尚未登录，使用默认配置启动");
+                CoreManager::global().apply_default_config().await?;
+                return Ok(None);
+            }
+            if is_proxy_not_needed(&err) {
+                logging!(info, Type::Config, "企业策略无需代理，使用默认配置启动");
                 CoreManager::global().apply_default_config().await?;
                 return Ok(None);
             }

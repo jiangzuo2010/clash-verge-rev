@@ -83,6 +83,8 @@
       "connecting": "Connecting",
       "ready": "Connected",
       "readyHint": "You can now access company business systems.",
+      "direct": "Signed in, no proxy needed",
+      "directHint": "Your network is used directly, without the company proxy.",
       "notReady": "Not connected",
       "notReadyHint": "Click Retry. If the problem persists, contact IT.",
       "retry": "Retry"

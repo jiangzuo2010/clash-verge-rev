@@ -309,7 +309,7 @@ async fn enterprise_system_proxy_override() -> Option<bool> {
         return None;
     }
 
-    Some(state.is_authenticated() && state.has_valid_cached_policy())
+    Some(state.needs_proxy())
 }
 
 singleton!(Sysopt, SYSOPT);

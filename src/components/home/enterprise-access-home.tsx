@@ -29,11 +29,13 @@ import { EnhancedCard } from '@/components/home/enhanced-card'
 import { UpdateViewer } from '@/components/setting/mods/update-viewer'
 import { useEnterprise } from '@/hooks/use-enterprise'
 import { useI18n } from '@/hooks/use-i18n'
+import { useSystemState } from '@/hooks/use-system-state'
 import { useUpdate } from '@/hooks/use-update'
 import { useVerge } from '@/hooks/use-verge'
 import {
   syncEnterprisePolicy,
   uploadEnterpriseDiagnostics,
+  type EnterpriseStateView,
 } from '@/services/enterprise'
 import { showNotice } from '@/services/notice-service'
 import { useEnterpriseLoginResult } from '@/store/app-store-context'
@@ -56,6 +58,9 @@ const BRAND_GOLD = '#f2c14e'
 const brandText = (theme: Theme) =>
   theme.palette.mode === 'dark' ? '#f08a91' : BRAND_RED
 
+const isDirect = (view?: EnterpriseStateView) =>
+  view?.policyStatus?.mode === 'managed-direct'
+
 const loginFeatures = [
   { key: 'identity', icon: <BadgeRounded /> },
   { key: 'encryption', icon: <LockRounded /> },
@@ -72,9 +77,14 @@ export const EnterpriseAccessHome = ({
     useEnterprise()
   const session = enterprise?.session
   const authenticated = session?.authenticated ?? false
-  const ready = Boolean(enterprise?.policyStatus)
+  const { runningMode, isLoading: runStateLoading } = useSystemState()
+  const direct = isDirect(enterprise)
+  const ready =
+    Boolean(enterprise?.policyStatus?.valid) &&
+    (direct || runningMode !== 'NotRunning')
   const [loggingIn, setLoggingIn] = useState(false)
   const [syncing, setSyncing] = useState(false)
+  const connecting = syncing || (runStateLoading && !direct)
 
   const onStartLogin = useLockFn(async () => {
     try {
@@ -95,9 +105,9 @@ export const EnterpriseAccessHome = ({
       return
     }
     setSyncing(true)
-    const synced = await syncPolicyAfterLogin(refetchEnterprise, t)
+    const view = await syncPolicyAfterLogin(refetchEnterprise, t)
     setSyncing(false)
-    if (synced) {
+    if (view && !isDirect(view)) {
       showNotice.success(t('home.enterprise.notices.connected'))
     }
   })
@@ -453,7 +463,7 @@ export const EnterpriseAccessHome = ({
             </Typography>
             <Stack spacing={0.75} sx={{ alignItems: 'center' }}>
               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                {syncing ? (
+                {connecting ? (
                   <CircularProgress size={16} />
                 ) : (
                   <Box
@@ -466,10 +476,14 @@ export const EnterpriseAccessHome = ({
                   />
                 )}
                 <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>
-                  {syncing
+                  {connecting
                     ? t('home.enterprise.connection.connecting')
                     : ready
-                      ? t('home.enterprise.connection.ready')
+                      ? t(
+                          direct
+                            ? 'home.enterprise.connection.direct'
+                            : 'home.enterprise.connection.ready',
+                        )
                       : t('home.enterprise.connection.notReady')}
                 </Typography>
               </Box>
@@ -478,8 +492,12 @@ export const EnterpriseAccessHome = ({
                 color="text.secondary"
                 sx={{ textAlign: 'center' }}
               >
-                {ready || syncing
-                  ? t('home.enterprise.connection.readyHint')
+                {ready || connecting
+                  ? t(
+                      direct
+                        ? 'home.enterprise.connection.directHint'
+                        : 'home.enterprise.connection.readyHint',
+                    )
                   : t('home.enterprise.connection.notReadyHint')}
               </Typography>
             </Stack>
@@ -488,7 +506,7 @@ export const EnterpriseAccessHome = ({
                 <Button
                   variant="contained"
                   startIcon={<SyncRounded />}
-                  disabled={syncing}
+                  disabled={connecting}
                   onClick={onSyncPolicy}
                   sx={{ borderRadius: 1.5 }}
                 >
@@ -670,13 +688,13 @@ async function syncPolicyAfterLogin(
   t: (key: string) => string,
 ) {
   try {
-    await syncEnterprisePolicy()
+    const view = await syncEnterprisePolicy()
     await refetchEnterprise()
-    return true
+    return view
   } catch (err) {
     await refetchEnterprise()
     showNotice.error(t('home.enterprise.notices.syncFailed'))
     console.error('[enterprise-login-sync] failed:', err)
-    return false
+    return undefined
   }
 }

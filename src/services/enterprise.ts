@@ -28,6 +28,7 @@ interface EnterprisePolicyStatus {
   mode: string
   expiresAt: string
   syncedAt: string
+  valid: boolean
 }
 
 interface EnterpriseAllowedResource {

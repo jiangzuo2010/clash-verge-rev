@@ -1,22 +1,22 @@
-use super::policy::EnterprisePolicy;
-use anyhow::Result;
+use super::policy::{EnterprisePolicy, EnterpriseProxy};
+use anyhow::{Context as _, Result};
 use serde_yaml_ng::{Mapping, Value};
 
 const COMPANY_PROXY_GROUP: &str = "COMPANY-PROXY";
 
 pub fn build_managed_proxy_config(policy: &EnterprisePolicy) -> Result<Mapping> {
     policy.validate()?;
+    let proxy = policy.proxy.as_ref().context("enterprise policy has no proxy")?;
 
     let mut config = Mapping::new();
     config.insert("mode".into(), "rule".into());
-    config.insert("proxies".into(), vec![proxy_value(policy)].into());
-    config.insert("proxy-groups".into(), vec![proxy_group_value(policy)].into());
+    config.insert("proxies".into(), vec![proxy_value(proxy)].into());
+    config.insert("proxy-groups".into(), vec![proxy_group_value(proxy)].into());
     config.insert("rules".into(), rules_value(policy));
     Ok(config)
 }
 
-fn proxy_value(policy: &EnterprisePolicy) -> Value {
-    let proxy = &policy.proxy;
+fn proxy_value(proxy: &EnterpriseProxy) -> Value {
     let mut value = serde_yaml_ng::to_value(proxy).unwrap_or_else(|_| Value::Mapping(Mapping::new()));
     if let Value::Mapping(map) = &mut value {
         // 服务端管理响应可能带 passwordConfigured，它不是 Mihomo 节点字段。
@@ -25,11 +25,11 @@ fn proxy_value(policy: &EnterprisePolicy) -> Value {
     value
 }
 
-fn proxy_group_value(policy: &EnterprisePolicy) -> Value {
+fn proxy_group_value(proxy: &EnterpriseProxy) -> Value {
     let mut value = Mapping::new();
     value.insert("name".into(), COMPANY_PROXY_GROUP.into());
     value.insert("type".into(), "select".into());
-    value.insert("proxies".into(), vec![policy.proxy.name.clone()].into());
+    value.insert("proxies".into(), vec![proxy.name.clone()].into());
     value.into()
 }
 
@@ -57,7 +57,7 @@ mod tests {
             mode: "managed-allowlist".into(),
             expires_at: "2099-01-01T00:00:00Z".into(),
             refresh_after_seconds: 600,
-            proxy: EnterpriseProxy {
+            proxy: Some(EnterpriseProxy {
                 name: "company-proxy".into(),
                 proxy_type: "http".into(),
                 server: "proxy.company.example".into(),
@@ -66,7 +66,7 @@ mod tests {
                 username: None,
                 password: None,
                 extra: BTreeMap::new(),
-            },
+            }),
             allowlist: vec![
                 EnterpriseAllowRule {
                     rule_type: EnterpriseAllowRuleType::Domain,
@@ -111,20 +111,20 @@ mod tests {
     #[test]
     fn build_managed_proxy_config_preserves_vless_reality_fields() {
         let mut policy = valid_policy();
-        policy.proxy.name = "LS-Reality".into();
-        policy.proxy.proxy_type = "vless".into();
-        policy.proxy.server = "111.22.333.134".into();
-        policy.proxy.port = 2323;
-        policy
-            .proxy
+        let proxy = policy.proxy.as_mut().expect("policy should have a proxy");
+        proxy.name = "LS-Reality".into();
+        proxy.proxy_type = "vless".into();
+        proxy.server = "111.22.333.134".into();
+        proxy.port = 2323;
+        proxy
             .extra
             .insert("uuid".into(), json!("8a89d453-7b31-46ab-8fb3-1b0369e2c5fa"));
-        policy.proxy.extra.insert("network".into(), json!("tcp"));
-        policy.proxy.extra.insert("udp".into(), json!(true));
-        policy.proxy.extra.insert("flow".into(), json!("xtls-rprx-vision"));
-        policy.proxy.extra.insert("servername".into(), json!("www.apple.com"));
-        policy.proxy.extra.insert("client-fingerprint".into(), json!("chrome"));
-        policy.proxy.extra.insert(
+        proxy.extra.insert("network".into(), json!("tcp"));
+        proxy.extra.insert("udp".into(), json!(true));
+        proxy.extra.insert("flow".into(), json!("xtls-rprx-vision"));
+        proxy.extra.insert("servername".into(), json!("www.apple.com"));
+        proxy.extra.insert("client-fingerprint".into(), json!("chrome"));
+        proxy.extra.insert(
             "reality-opts".into(),
             json!({
                 "public-key": "sPHwDXwDn06gcZbO4kgpzwlSt3pjUEJqTm22GIBK3EI",
