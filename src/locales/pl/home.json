@@ -83,6 +83,8 @@
       "connecting": "Łączenie",
       "ready": "Połączono",
       "readyHint": "Możesz teraz korzystać z firmowych systemów.",
+      "direct": "Zalogowano, proxy nie jest wymagane",
+      "directHint": "Twoja sieć działa bezpośrednio, bez firmowego proxy.",
       "notReady": "Brak połączenia",
       "notReadyHint": "Kliknij „Ponów”. Jeśli problem się powtarza, skontaktuj się z działem IT.",
       "retry": "Ponów"

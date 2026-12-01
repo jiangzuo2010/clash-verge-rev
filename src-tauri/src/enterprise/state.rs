@@ -156,6 +156,7 @@ pub struct EnterprisePolicyStatus {
     pub mode: String,
     pub expires_at: String,
     pub synced_at: String,
+    pub valid: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -338,6 +339,19 @@ impl EnterpriseState {
             .is_some_and(|cached| cached.policy.validate().is_ok())
     }
 
+    /// Ignores expiry: a direct policy grants no network access, so there is nothing to revoke when it lapses.
+    pub fn has_direct_policy(&self) -> bool {
+        self.is_authenticated()
+            && self
+                .cached_policy
+                .as_ref()
+                .is_some_and(|cached| cached.policy.is_direct())
+    }
+
+    pub fn needs_proxy(&self) -> bool {
+        self.is_authenticated() && self.has_valid_cached_policy() && !self.has_direct_policy()
+    }
+
     pub fn has_advanced_access(&self) -> bool {
         self.is_authenticated()
             && self.has_valid_cached_policy()
@@ -374,6 +388,7 @@ impl EnterpriseState {
                 mode: cached.policy.mode.clone(),
                 expires_at: cached.policy.expires_at.clone(),
                 synced_at: cached.synced_at.clone(),
+                valid: cached.policy.validate().is_ok(),
             }),
             allowed_resources: self
                 .cached_policy
@@ -411,11 +426,30 @@ impl std::fmt::Display for EnterpriseLoginRequired {
 
 impl std::error::Error for EnterpriseLoginRequired {}
 
+/// A direct policy runs without a core; like being signed out, that is not a configuration error.
+#[derive(Debug)]
+struct EnterpriseProxyNotNeeded;
+
+impl std::fmt::Display for EnterpriseProxyNotNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("enterprise policy does not use a proxy")
+    }
+}
+
+impl std::error::Error for EnterpriseProxyNotNeeded {}
+
 pub fn ensure_managed_config_allowed(state: &EnterpriseState) -> Result<()> {
     if state.config.enabled && !state.is_authenticated() {
         return Err(EnterpriseLoginRequired.into());
     }
+    if state.has_direct_policy() {
+        return Err(EnterpriseProxyNotNeeded.into());
+    }
     Ok(())
+}
+
+pub fn is_proxy_not_needed(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<EnterpriseProxyNotNeeded>().is_some()
 }
 
 pub fn is_login_required(err: &anyhow::Error) -> bool {
@@ -570,7 +604,7 @@ mod tests {
                 mode: "managed-allowlist".into(),
                 expires_at: "2099-01-01T00:00:00Z".into(),
                 refresh_after_seconds: 600,
-                proxy: super::super::policy::EnterpriseProxy {
+                proxy: Some(super::super::policy::EnterpriseProxy {
                     name: "company-proxy".into(),
                     proxy_type: "http".into(),
                     server: "proxy.company.example".into(),
@@ -579,7 +613,7 @@ mod tests {
                     username: None,
                     password: None,
                     extra: std::collections::BTreeMap::new(),
-                },
+                }),
                 allowlist: vec![super::super::policy::EnterpriseAllowRule {
                     rule_type: super::super::policy::EnterpriseAllowRuleType::DomainSuffix,
                     value: ".corp.company.example".into(),
@@ -617,7 +651,7 @@ mod tests {
             mode: "managed-allowlist".into(),
             expires_at: "2099-01-01T00:00:00Z".into(),
             refresh_after_seconds: 600,
-            proxy: super::super::policy::EnterpriseProxy {
+            proxy: Some(super::super::policy::EnterpriseProxy {
                 name: "company-proxy".into(),
                 proxy_type: "http".into(),
                 server: "proxy.company.example".into(),
@@ -626,7 +660,7 @@ mod tests {
                 username: None,
                 password: None,
                 extra: std::collections::BTreeMap::new(),
-            },
+            }),
             allowlist: vec![super::super::policy::EnterpriseAllowRule {
                 rule_type: super::super::policy::EnterpriseAllowRuleType::Domain,
                 value: "docs.company.example".into(),
@@ -648,7 +682,7 @@ mod tests {
                 mode: "managed-allowlist".into(),
                 expires_at: "2000-01-01T00:00:00Z".into(),
                 refresh_after_seconds: 600,
-                proxy: super::super::policy::EnterpriseProxy {
+                proxy: Some(super::super::policy::EnterpriseProxy {
                     name: "company-proxy".into(),
                     proxy_type: "http".into(),
                     server: "proxy.company.example".into(),
@@ -657,7 +691,7 @@ mod tests {
                     username: None,
                     password: None,
                     extra: std::collections::BTreeMap::new(),
-                },
+                }),
                 allowlist: vec![super::super::policy::EnterpriseAllowRule {
                     rule_type: super::super::policy::EnterpriseAllowRuleType::Domain,
                     value: "docs.company.example".into(),
@@ -684,6 +718,21 @@ mod tests {
     }
 
     #[test]
+    fn direct_policy_stays_hands_off_even_after_it_expires() {
+        for (expires_at, valid) in [("2099-01-01T00:00:00Z", true), ("2000-01-01T00:00:00Z", false)] {
+            let mut state = authenticated_state();
+            let mut cached = cached_policy(expires_at, false);
+            cached.policy.mode = "managed-direct".into();
+            state.cached_policy = Some(cached);
+
+            assert!(state.has_direct_policy());
+            assert!(!state.needs_proxy());
+            assert!(ensure_managed_config_allowed(&state).is_err_and(|err| is_proxy_not_needed(&err)));
+            assert_eq!(state.to_view().policy_status.map(|status| status.valid), Some(valid));
+        }
+    }
+
+    #[test]
     fn personal_mode_may_generate_config() {
         let mut state = EnterpriseState::default();
         state.config.enabled = false;
@@ -706,7 +755,7 @@ mod tests {
                 mode: "managed-allowlist".into(),
                 expires_at: expires_at.into(),
                 refresh_after_seconds: 600,
-                proxy: super::super::policy::EnterpriseProxy {
+                proxy: Some(super::super::policy::EnterpriseProxy {
                     name: "company-proxy".into(),
                     proxy_type: "http".into(),
                     server: "proxy.company.example".into(),
@@ -715,7 +764,7 @@ mod tests {
                     username: None,
                     password: None,
                     extra: std::collections::BTreeMap::new(),
-                },
+                }),
                 allowlist: vec![super::super::policy::EnterpriseAllowRule {
                     rule_type: super::super::policy::EnterpriseAllowRuleType::Domain,
                     value: "docs.company.example".into(),

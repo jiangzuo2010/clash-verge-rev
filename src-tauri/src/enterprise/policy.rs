@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 
 const MANAGED_ALLOWLIST_MODE: &str = "managed-allowlist";
+const MANAGED_DIRECT_MODE: &str = "managed-direct";
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -13,7 +14,9 @@ pub struct EnterprisePolicy {
     pub mode: String,
     pub expires_at: String,
     pub refresh_after_seconds: u64,
-    pub proxy: EnterpriseProxy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<EnterpriseProxy>,
+    #[serde(default)]
     pub allowlist: Vec<EnterpriseAllowRule>,
     #[serde(default)]
     pub access: EnterprisePolicyAccess,
@@ -67,6 +70,7 @@ pub enum EnterprisePolicyError {
     InvalidExpiresAt(String),
     Expired,
     InvalidRefreshInterval,
+    MissingProxy,
     EmptyProxyName,
     EmptyProxyType,
     InvalidProxyName(String),
@@ -84,6 +88,7 @@ impl Display for EnterprisePolicyError {
             Self::InvalidExpiresAt(value) => write!(f, "invalid enterprise policy expiresAt: {value}"),
             Self::Expired => f.write_str("enterprise policy is expired"),
             Self::InvalidRefreshInterval => f.write_str("enterprise policy refreshAfterSeconds must be greater than 0"),
+            Self::MissingProxy => f.write_str("enterprise policy proxy is missing"),
             Self::EmptyProxyName => f.write_str("enterprise proxy name is empty"),
             Self::EmptyProxyType => f.write_str("enterprise proxy type is empty"),
             Self::InvalidProxyName(name) => write!(f, "invalid enterprise proxy name: {name}"),
@@ -98,6 +103,11 @@ impl Display for EnterprisePolicyError {
 impl std::error::Error for EnterprisePolicyError {}
 
 impl EnterprisePolicy {
+    /// The user signs in but needs no proxy, so the client runs no core and leaves the network alone.
+    pub fn is_direct(&self) -> bool {
+        self.mode == MANAGED_DIRECT_MODE
+    }
+
     pub fn validate(&self) -> Result<(), EnterprisePolicyError> {
         self.validate_at(Utc::now())
     }
@@ -106,7 +116,7 @@ impl EnterprisePolicy {
         if self.version.trim().is_empty() {
             return Err(EnterprisePolicyError::EmptyVersion);
         }
-        if self.mode != MANAGED_ALLOWLIST_MODE {
+        if self.mode != MANAGED_ALLOWLIST_MODE && !self.is_direct() {
             return Err(EnterprisePolicyError::UnsupportedMode(self.mode.clone()));
         }
         if self.refresh_after_seconds == 0 {
@@ -120,7 +130,14 @@ impl EnterprisePolicy {
             return Err(EnterprisePolicyError::Expired);
         }
 
-        self.proxy.validate()?;
+        if self.is_direct() {
+            return Ok(());
+        }
+
+        self.proxy
+            .as_ref()
+            .ok_or(EnterprisePolicyError::MissingProxy)?
+            .validate()?;
         if self.allowlist.is_empty() {
             return Err(EnterprisePolicyError::EmptyAllowlist);
         }
@@ -210,7 +227,7 @@ mod tests {
             mode: MANAGED_ALLOWLIST_MODE.into(),
             expires_at: "2099-01-01T00:00:00Z".into(),
             refresh_after_seconds: 600,
-            proxy: EnterpriseProxy {
+            proxy: Some(EnterpriseProxy {
                 name: "company-proxy".into(),
                 proxy_type: "http".into(),
                 server: "proxy.company.example".into(),
@@ -219,7 +236,7 @@ mod tests {
                 username: None,
                 password: None,
                 extra: BTreeMap::new(),
-            },
+            }),
             allowlist: vec![
                 EnterpriseAllowRule {
                     rule_type: EnterpriseAllowRuleType::Domain,
@@ -267,9 +284,24 @@ mod tests {
     #[test]
     fn validate_rejects_zero_proxy_port() {
         let mut policy = valid_policy();
-        policy.proxy.port = 0;
+        policy.proxy.as_mut().expect("policy should have a proxy").port = 0;
 
         assert_eq!(policy.validate(), Err(EnterprisePolicyError::InvalidProxyPort));
+    }
+
+    #[test]
+    fn only_direct_policy_may_omit_proxy_and_allowlist() {
+        let mut policy: EnterprisePolicy = serde_json::from_value(serde_json::json!({
+            "version": "v1",
+            "mode": "managed-direct",
+            "expiresAt": "2099-01-01T00:00:00Z",
+            "refreshAfterSeconds": 600
+        }))
+        .expect("policy JSON should deserialize");
+        assert_eq!(policy.validate(), Ok(()));
+
+        policy.mode = MANAGED_ALLOWLIST_MODE.into();
+        assert_eq!(policy.validate(), Err(EnterprisePolicyError::MissingProxy));
     }
 
     #[test]

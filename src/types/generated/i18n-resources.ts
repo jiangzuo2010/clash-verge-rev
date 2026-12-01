@@ -183,6 +183,8 @@ export interface TranslationResources {
         }
         connection: {
           connecting: string
+          direct: string
+          directHint: string
           greeting: string
           notReady: string
           notReadyHint: string

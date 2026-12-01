@@ -65,7 +65,7 @@ mod tests {
                 mode: "managed-allowlist".into(),
                 expires_at: "2099-01-01T00:00:00Z".into(),
                 refresh_after_seconds: 1,
-                proxy: EnterpriseProxy {
+                proxy: Some(EnterpriseProxy {
                     name: "company-proxy".into(),
                     proxy_type: "http".into(),
                     server: "proxy.company.example".into(),
@@ -74,7 +74,7 @@ mod tests {
                     username: None,
                     password: None,
                     extra: BTreeMap::new(),
-                },
+                }),
                 allowlist: vec![EnterpriseAllowRule {
                     rule_type: EnterpriseAllowRuleType::Domain,
                     value: "docs.company.example".into(),

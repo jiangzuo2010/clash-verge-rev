@@ -82,6 +82,8 @@ export const translationKeys = [
   'home.enterprise.connection.connecting',
   'home.enterprise.connection.ready',
   'home.enterprise.connection.readyHint',
+  'home.enterprise.connection.direct',
+  'home.enterprise.connection.directHint',
   'home.enterprise.connection.notReady',
   'home.enterprise.connection.notReadyHint',
   'home.enterprise.connection.retry',

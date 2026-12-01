@@ -83,6 +83,8 @@
       "connecting": "正在連線",
       "ready": "已連線",
       "readyHint": "現在可以存取公司業務系統。",
+      "direct": "已登入，無需代理",
+      "directHint": "您的網路可以直接存取，無需連線公司代理。",
       "notReady": "連線未就緒",
       "notReadyHint": "請點擊重試，如仍無法使用請聯絡 IT。",
       "retry": "重試"

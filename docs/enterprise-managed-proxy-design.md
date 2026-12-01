@@ -112,6 +112,7 @@ Authorization: Bearer <access_token>
 - `refreshAfterSeconds`：客户端下一次刷新建议。
 - `proxy`：公司代理出口配置。
 - `allowlist`：允许经公司代理访问的资源集合，当前支持 `domain`、`domain_suffix`、`ip_cidr`。
+- `mode`：`managed-allowlist` 必须带 `proxy` 和非空 `allowlist`。`managed-direct` 用于不需要代理的用户，可省略这两个字段；客户端不启动内核，不改动系统代理和 DNS，登录、策略同步、日志上传和更新照常。不支持 `managed-direct` 的旧客户端会拒绝该策略，因此要先升级客户端再下发。
 
 当前策略是域名/IP 级白名单，不支持路径级 URL 强约束。原因是 mihomo 规则无法按 HTTP path 做通用路由，HTTPS path 对本地代理也不可见；如果后续必须支持 `https://host/path` 粒度，需要引入 PAC 作为浏览器路径选择层，或实现专用本地 HTTP 代理做请求级校验。不能只把 path 写进 mihomo 规则，否则会形成虚假的安全边界。
 
